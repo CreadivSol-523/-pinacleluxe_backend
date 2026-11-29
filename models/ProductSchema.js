@@ -58,6 +58,13 @@ const ProductSchema = new mongoose.Schema(
          index: true,
          trim: true,
       },
+      type: {
+         type: [String],
+         required: true,
+         unique: true,
+         index: true,
+         trim: true,
+      },
       description: { type: String, trim: true },
       categories: {
          type: [

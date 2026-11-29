@@ -51,13 +51,14 @@ const resolveRegionByCode = async (regionCode) => {
 
 export const getProducts = async (req, res, next) => {
    try {
-      const { search = "", category, isActive, regionCode } = req.query;
+      const { search = "", category, type, isActive, regionCode } = req.query;
 
       // Page/limit sanitize + limit pe cap
       const page = Math.max(1, Number(req.query.page) || 1);
       const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 10));
 
       const query = {};
+      const and = []; // saari $or conditions yahan jama hongi, taake ek dusre ko overwrite na karein
 
       if (search) {
          if (typeof search === "object") {
@@ -68,7 +69,11 @@ export const getProducts = async (req, res, next) => {
                query["variants.material"] = { $regex: escapeRegex(search.material), $options: "i" };
             }
             if (search.color) {
-               query["variants.colors.hex.colorName"] = { $regex: escapeRegex(search.color), $options: "i" };
+               // Filter list me naam ya hex code aata hai, isliye dono me exact match
+               const colorRegex = new RegExp(`^${escapeRegex(search.color)}$`, "i");
+               and.push({
+                  $or: [{ "variants.colors.hex.colorName": colorRegex }, { "variants.colors.hex.code": colorRegex }],
+               });
             }
          } else {
             query.name = { $regex: escapeRegex(search), $options: "i" };
@@ -84,6 +89,14 @@ export const getProducts = async (req, res, next) => {
             });
          }
          query.$or = [{ category: catId }, { categories: catId }];
+      } else if (type) {
+         // Category nahi hai, to type se filter
+         // ?type=shop  ya  ?type=shop&type=new-arrival  ya  ?type=shop,new-arrival
+         const types = (Array.isArray(type) ? type : String(type).split(",")).map((t) => String(t).trim()).filter(Boolean);
+
+         if (types.length) {
+            query.type = { $in: types };
+         }
       }
 
       if (isActive !== undefined) {
@@ -108,17 +121,16 @@ export const getProducts = async (req, res, next) => {
             });
          }
 
-         // category ka $or already use ho raha hai, isliye $and mein daala
-         query.$and = [
-            {
-               $or: [{ "pricing.region": region._id }, { "variants.price.region": region._id }],
-            },
-         ];
+         and.push({
+            $or: [{ "pricing.region": region._id }, { "variants.price.region": region._id }],
+         });
       }
+
+      if (and.length) query.$and = and;
 
       const skip = (page - 1) * limit;
 
-      let productsQuery = ProductModel.find(query).populate("categories", "name slug").populate("categories", "name slug").populate("accessories");
+      let productsQuery = ProductModel.find(query).populate("categories", "name slug").populate("accessories");
 
       // Region ke bina: pehle jesa populate. Region ke sath: populate ki zaroorat nahi,
       // kyunke region doc hamare paas already hai (neeche attach hoga)
@@ -151,9 +163,6 @@ export const getProducts = async (req, res, next) => {
       }
 
       const pages = Math.ceil(total / limit);
-
-      // Response ab region pe depend karta hai, cache karo to key mein regionCode zaroor rakho
-      // res.set("Cache-Control", "public, max-age=30, stale-while-revalidate=60");
 
       res.status(200).json({
          success: true,
@@ -253,14 +262,15 @@ export const getProducts = async (req, res, next) => {
 // Get product filters (badges, colors, materials)
 export const getProductFilters = async (req, res, next) => {
    try {
-      const { category } = req.query;
+      const { category, type } = req.query;
       const query = {};
 
       if (category) {
+         // Category di gayi ho to sirf category se filter (type ignore)
          let catId = category;
          if (!mongoose.Types.ObjectId.isValid(category)) {
             const foundCategory = await CategoryModel.findOne({
-               $or: [{ slug: category }, { name: { $regex: new RegExp(`^${category}$`, "i") } }],
+               $or: [{ slug: category }, { name: { $regex: new RegExp(`^${escapeRegex(category)}$`, "i") } }],
             });
             if (foundCategory) {
                catId = foundCategory._id;
@@ -268,6 +278,13 @@ export const getProductFilters = async (req, res, next) => {
          }
          if (mongoose.Types.ObjectId.isValid(catId)) {
             query.$or = [{ category: catId }, { categories: catId }];
+         }
+      } else if (type) {
+         // ?type=shop  ya  ?type=shop&type=new-arrival  ya  ?type=shop,new-arrival
+         const types = (Array.isArray(type) ? type : String(type).split(",")).map((t) => String(t).trim()).filter(Boolean);
+
+         if (types.length) {
+            query.type = { $in: types };
          }
       }
 
@@ -578,10 +595,26 @@ export const getSingleProduct = async (req, res, next) => {
 // };
 export const createProduct = async (req, res) => {
    try {
-      let { name, description, categories, badge, isVariable, pricing, variants, stock, accessories, thumbnail, productImages } = req.body;
+      let { name, description, categories, badge, isVariable, pricing, variants, stock, accessories, thumbnail, productImages, type } = req.body;
 
       if (!name) {
          return res.status(400).json({ success: false, message: "Name is required" });
+      }
+
+      if (!Array.isArray(type) || type.length === 0) {
+         return res.status(400).json({
+            success: false,
+            message: "type must be a non-empty array",
+         });
+      }
+
+      type = type.map((item) => String(item).trim()).filter(Boolean);
+
+      if (type.length === 0) {
+         return res.status(400).json({
+            success: false,
+            message: "At least one valid type is required",
+         });
       }
 
       if (typeof categories === "string") categories = JSON.parse(categories);
@@ -660,6 +693,7 @@ export const createProduct = async (req, res) => {
          slug: uniqueSlug,
          description,
          categories,
+         type,
          accessories,
          badge,
          isVariable: variable,
@@ -677,6 +711,206 @@ export const createProduct = async (req, res) => {
 };
 
 // Update product
+
+// export const updateProduct = async (req, res) => {
+//    try {
+//       const updateData = { ...req.body };
+//       delete updateData.images;
+//       delete updateData.thumbnail;
+
+//       const product = await ProductModel.findById(req.params.id);
+
+//       if (!product) {
+//          return res.status(404).json({
+//             success: false,
+//             message: "Product not found",
+//          });
+//       }
+
+//       if (updateData.name) {
+//          const slug = slugify(updateData.name, {
+//             lower: true,
+//             strict: true,
+//          });
+
+//          let uniqueSlug = slug;
+//          let count = 1;
+
+//          while (
+//             await ProductModel.findOne({
+//                slug: uniqueSlug,
+//                _id: { $ne: product._id },
+//             })
+//          ) {
+//             uniqueSlug = `${slug}-${count++}`;
+//          }
+
+//          updateData.slug = uniqueSlug;
+//       }
+
+//       if (typeof updateData.categories === "string") {
+//          updateData.categories = JSON.parse(updateData.categories);
+//       }
+
+//       if (updateData.categories) {
+//          if (!Array.isArray(updateData.categories)) {
+//             return res.status(400).json({
+//                success: false,
+//                message: "categories must be an array",
+//             });
+//          }
+
+//          const invalidIds = updateData.categories.filter((id) => !mongoose.Types.ObjectId.isValid(id));
+
+//          if (invalidIds.length) {
+//             return res.status(400).json({
+//                success: false,
+//                message: "Invalid category IDs",
+//                invalidIds,
+//             });
+//          }
+
+//          const existing = await CategoryModel.find({
+//             _id: { $in: updateData.categories },
+//          });
+
+//          if (existing.length !== updateData.categories.length) {
+//             return res.status(400).json({
+//                success: false,
+//                message: "Some categories do not exist",
+//             });
+//          }
+//       }
+
+//       // Type validation
+//       if (typeof updateData.type === "string") {
+//          updateData.type = JSON.parse(updateData.type);
+//       }
+
+//       if (updateData.type !== undefined) {
+//          if (!Array.isArray(updateData.type) || updateData.type.length === 0) {
+//             return res.status(400).json({
+//                success: false,
+//                message: "type must be a non-empty array",
+//             });
+//          }
+
+//          updateData.type = updateData.type.map((item) => String(item).trim()).filter(Boolean);
+
+//          if (updateData.type.length === 0) {
+//             return res.status(400).json({
+//                success: false,
+//                message: "At least one valid type is required",
+//             });
+//          }
+//       }
+
+//       if (typeof updateData.variants === "string") {
+//          updateData.variants = JSON.parse(updateData.variants);
+//       }
+
+//       if (typeof updateData.pricing === "string") {
+//          updateData.pricing = JSON.parse(updateData.pricing);
+//       }
+
+//       if (updateData.pricing != null && !Array.isArray(updateData.pricing)) {
+//          return res.status(400).json({
+//             success: false,
+//             message: "pricing must be an array",
+//          });
+//       }
+
+//       // If pricing provided in update, resolve region refs
+//       if (Array.isArray(updateData.pricing) && updateData.pricing.length > 0) {
+//          const processedPricing = [];
+//          for (const entry of updateData.pricing) {
+//             const { region: regionRef, price: regionPrice, discountMode, discountValue } = entry || {};
+
+//             if (!regionRef || regionPrice == null) {
+//                return res.status(400).json({
+//                   success: false,
+//                   message: "Each pricing entry must include region and price",
+//                });
+//             }
+//             let region;
+//             if (mongoose.Types.ObjectId.isValid(regionRef)) {
+//                region = await RegionModel.findById(regionRef);
+//             } else if (typeof regionRef === "string") {
+//                region = await RegionModel.findOne({ code: regionRef.toUpperCase().trim() });
+//             }
+
+//             if (!region) {
+//                return res.status(400).json({
+//                   success: false,
+//                   message: `Region not found: ${regionRef}`,
+//                });
+//             }
+
+//             processedPricing.push({
+//                region: region._id,
+//                price: Number(regionPrice),
+//                discountMode,
+//                discountValue: discountValue || 0,
+//             });
+//          }
+
+//          updateData.pricing = processedPricing;
+//       }
+
+//       if (updateData.variants) {
+//          if (!Array.isArray(updateData.variants)) {
+//             return res.status(400).json({
+//                success: false,
+//                message: "variants must be an array",
+//             });
+//          }
+
+//          const oldVariantUrls = collectVariantImageUrls(product.variants);
+//          console.log(updateData.variants[0]);
+//          try {
+//             updateData.variants = await buildProcessedVariantsForUpdate(updateData.variants, req.files, product.variants);
+//          } catch (e) {
+//             const status = e.status || 400;
+//             return res.status(status).json({
+//                success: false,
+//                message: e.message,
+//             });
+//          }
+
+//          const newVariantUrlSet = new Set(collectVariantImageUrls(updateData.variants));
+//          await destroyCloudinaryUrls(oldVariantUrls.filter((u) => !newVariantUrlSet.has(u)));
+//       }
+
+//       if (req.files?.productImages) {
+//          const newProductImages = await uploadMany(req.files.productImages, "products");
+//          if (newProductImages.length > 0) {
+//             await destroyCloudinaryUrls(product.images || []);
+//             updateData.images = newProductImages;
+//          }
+//       }
+
+//       if (req.files?.thumbnails || req.files?.thumbnail) {
+//          const newThumbnails = await uploadMany(req.files.thumbnails || req.files.thumbnail, "products/thumbnails");
+//          if (newThumbnails.length > 0) {
+//             await destroyCloudinaryUrls(product.thumbnail || []);
+//             updateData.thumbnail = newThumbnails;
+//          }
+//       }
+
+//       const updated = await ProductModel.findByIdAndUpdate(req.params.id, { $set: updateData }, { new: true });
+
+//       res.json({
+//          success: true,
+//          product: updated,
+//       });
+//    } catch (error) {
+//       res.status(500).json({
+//          success: false,
+//          error: error.message,
+//       });
+//    }
+// };
+
 export const updateProduct = async (req, res) => {
    try {
       const updateData = { ...req.body };
@@ -743,6 +977,33 @@ export const updateProduct = async (req, res) => {
             return res.status(400).json({
                success: false,
                message: "Some categories do not exist",
+            });
+         }
+      }
+
+      // Type validation
+      if (typeof updateData.type === "string") {
+         try {
+            updateData.type = JSON.parse(updateData.type);
+         } catch {
+            updateData.type = [updateData.type];
+         }
+      }
+
+      if (updateData.type !== undefined) {
+         if (!Array.isArray(updateData.type) || updateData.type.length === 0) {
+            return res.status(400).json({
+               success: false,
+               message: "type must be a non-empty array",
+            });
+         }
+
+         updateData.type = updateData.type.map((item) => String(item).trim()).filter(Boolean);
+
+         if (updateData.type.length === 0) {
+            return res.status(400).json({
+               success: false,
+               message: "At least one valid type is required",
             });
          }
       }

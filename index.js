@@ -20,6 +20,8 @@ import OrderRoutes from "./routes/OrderRoutes.js";
 import RegionRoutes from "./routes/RegionRoutes.js";
 import WebsiteSectionRouter from "./routes/WebsiteSectionRouter.js";
 import PaymentRoutes from "./routes/PaymentRoutes.js";
+import MenuRoutes from "./routes/MenuRoutes.js";
+import CollectionLayoutRoutes from "./routes/CollectionLayoutRoutes.js";
 import { handleStripeWebhook } from "./controllers/PaymentController.js";
 import swaggerUi from "swagger-ui-express";
 import swaggerSpec from "./swagger.js";
@@ -89,6 +91,8 @@ app.use("/api/order", OrderRoutes);
 app.use("/api/region", RegionRoutes);
 app.use("/api/webSection", WebsiteSectionRouter);
 app.use("/api/payment", PaymentRoutes);
+app.use("/api/menus", MenuRoutes);
+app.use("/api/collectionLayout", CollectionLayoutRoutes);
 
 // === Error Handler
 app.use(ErrorHandler);
