@@ -1,8 +1,10 @@
 import PayFastService from "../services/PayFastService.js";
 import StripeService from "../services/StripeService.js";
 import OrderModel from "../models/OrderSchema.js";
+import CheckoutSessionModel from "../models/CheckoutSessionSchema.js";
 import GeolocationService from "../services/GeolocationService.js";
 import PaymentProviderService from "../services/PaymentProviderService.js";
+import { finalizeOrderFromSuccess } from "../services/OrderService.js";
 
 /**
  * GET /api/payment/location
@@ -33,13 +35,51 @@ export const detectLocation = async (req, res) => {
 };
 
 /**
+ * POST /api/payment/prepare
+ * Prepares a payment session WITHOUT creating an Order document yet.
+ * Returns { success, provider, sessionId, clientSecret, formPostURL, formFields, ... }
+ */
+export const preparePayment = async (req, res, next) => {
+    try {
+        const { customerDetails, orderItems, shippingPrice, paymentMethod, userMobileNumber } = req.body;
+        const result = await PaymentProviderService.preparePaymentSession({
+            customerDetails,
+            orderItems,
+            shippingPrice,
+            paymentMethod,
+            req,
+            userMobileNumber,
+        });
+
+        res.status(200).json(result);
+    } catch (error) {
+        next(error);
+    }
+};
+
+/**
  * POST /api/payment/initialize
  * Unified backend payment provider selection & session initializer.
  * Automatically selects PayFast for PK, Stripe for all other countries.
  */
 export const initializeUnifiedPayment = async (req, res, next) => {
     try {
-        const { orderId, userMobileNumber } = req.body;
+        const { orderId, sessionId, customerDetails, orderItems, shippingPrice, paymentMethod, userMobileNumber } = req.body;
+
+        // If customer details & order items provided, run Approach 1 (Session first, NO order yet)
+        if (customerDetails && orderItems) {
+            const result = await PaymentProviderService.preparePaymentSession({
+                customerDetails,
+                orderItems,
+                shippingPrice,
+                paymentMethod,
+                req,
+                userMobileNumber,
+            });
+            return res.status(200).json(result);
+        }
+
+        // Backward compatibility: If an existing orderId was passed
         const result = await PaymentProviderService.initializePayment({
             orderId,
             req,
@@ -147,16 +187,59 @@ export const handlePayFastCallback = async (req, res, next) => {
     try {
         const result = PayFastService.validateCallback(req.query);
         const frontendUrl = process.env.FRONTEND_URL || "http://localhost:3000";
+        const { sessionId, type } = req.query;
 
-        // basket_id was built as ORD-<last8chars of orderId>
-        // We need to find the order. We stored the orderId in the basket_id format.
-        // Find by looking up the order whose _id ends with the basket portion.
-        const basketId = result.basketId;
+        const basketId = result.basketId || "";
 
-        // Extract the last 8 chars (the mongo id suffix) from ORD-XXXXXXXX
+        // Check if this was a CheckoutSession (Approach 1: basket starts with CHK-)
+        let checkoutSession = null;
+        if (sessionId) {
+            checkoutSession = await CheckoutSessionModel.findById(sessionId);
+        }
+        if (!checkoutSession && basketId.startsWith("CHK-")) {
+            const suffix = basketId.replace("CHK-", "").toLowerCase();
+            const sessions = await CheckoutSessionModel.find({ status: "pending" }).sort({ createdAt: -1 });
+            for (const s of sessions) {
+                if (s._id.toString().slice(-8).toUpperCase() === suffix.toUpperCase()) {
+                    checkoutSession = s;
+                    break;
+                }
+            }
+        }
+
+        // APPROACH 1 FLOW: Mint Order ONLY when PayFast confirms success
+        if (checkoutSession) {
+            if (!result.valid || !result.isSuccess) {
+                checkoutSession.status = "failed";
+                await checkoutSession.save();
+                console.log(`❌ PayFast payment failed/cancelled for checkout session ${checkoutSession._id}`);
+                return res.redirect(
+                    `${frontendUrl}/checkout?payment=failed&message=${encodeURIComponent(result.errMsg || "Payment was cancelled or declined by PayFast")}`
+                );
+            }
+
+            // SUCCESS: Finalize order and atomically decrement stock!
+            try {
+                const finalOrder = await finalizeOrderFromSuccess({
+                    checkoutSessionId: checkoutSession._id,
+                    gatewayTransactionId: result.transactionId,
+                    paymentGateway: "PayFast",
+                    paymentStatus: "Paid",
+                });
+
+                return res.redirect(
+                    `${frontendUrl}/order-confirmation/${finalOrder._id}?payment=success`
+                );
+            } catch (finalizeErr) {
+                console.error("Order finalization error after PayFast success:", finalizeErr);
+                return res.redirect(
+                    `${frontendUrl}/checkout?payment=error&message=${encodeURIComponent(finalizeErr.message)}`
+                );
+            }
+        }
+
+        // BACKWARD COMPATIBILITY: Existing Order-first flow
         const idSuffix = basketId.replace("ORD-", "").toLowerCase();
-
-        // Find the matching order
         const orders = await OrderModel.find({
             paymentGateway: "PayFast",
             paymentStatus: "Pending",
@@ -171,7 +254,6 @@ export const handlePayFastCallback = async (req, res, next) => {
         }
 
         if (!order) {
-            // Redirect to frontend with error
             return res.redirect(`${frontendUrl}/checkout?payment=error&message=Order+not+found`);
         }
 
@@ -271,10 +353,33 @@ export const createStripePaymentIntent = async (req, res, next) => {
  */
 export const confirmStripePayment = async (req, res, next) => {
     try {
-        const { orderId, paymentIntentId } = req.body;
+        const { orderId, sessionId, paymentIntentId } = req.body;
 
+        // APPROACH 1 FLOW: If sessionId is passed, this is a CheckoutSession
+        const sessionKey = sessionId || (orderId && !orderId.startsWith("ord_") ? orderId : null);
+        if (sessionKey) {
+            const checkoutSession = await CheckoutSessionModel.findById(sessionKey);
+            if (checkoutSession) {
+                // Finalize order atomically and decrement stock!
+                const finalOrder = await finalizeOrderFromSuccess({
+                    checkoutSessionId: checkoutSession._id,
+                    gatewayTransactionId: paymentIntentId || checkoutSession.gatewayTransactionId,
+                    paymentGateway: "Stripe",
+                    paymentStatus: "Paid",
+                });
+
+                return res.status(200).json({
+                    success: true,
+                    message: "Payment confirmed and order created successfully",
+                    order: finalOrder,
+                    orderId: finalOrder._id,
+                });
+            }
+        }
+
+        // BACKWARD COMPATIBILITY: If existing order was passed
         if (!orderId) {
-            return res.status(400).json({ success: false, message: "orderId is required" });
+            return res.status(400).json({ success: false, message: "orderId or sessionId is required" });
         }
 
         const order = await OrderModel.findById(orderId);
@@ -293,6 +398,7 @@ export const confirmStripePayment = async (req, res, next) => {
             success: true,
             message: "Payment confirmed successfully",
             order,
+            orderId: order._id,
         });
     } catch (error) {
         next(error);
@@ -386,16 +492,30 @@ export const handleStripeWebhook = async (req, res) => {
         switch (event.type) {
             case "payment_intent.succeeded": {
                 const paymentIntent = event.data.object;
-                const orderId = paymentIntent.metadata?.orderId;
+                const metadataId = paymentIntent.metadata?.orderId;
 
-                if (orderId) {
-                    const order = await OrderModel.findById(orderId);
+                // Check if this metadataId was a CheckoutSession (Approach 1)
+                if (metadataId) {
+                    const checkoutSession = await CheckoutSessionModel.findById(metadataId);
+                    if (checkoutSession && checkoutSession.status !== "completed") {
+                        await finalizeOrderFromSuccess({
+                            checkoutSessionId: checkoutSession._id,
+                            gatewayTransactionId: paymentIntent.id,
+                            paymentGateway: "Stripe",
+                            paymentStatus: "Paid",
+                        });
+                        console.log(`✅ Webhook: Order minted from CheckoutSession ${metadataId}`);
+                        break;
+                    }
+
+                    // Otherwise check existing Order
+                    const order = await OrderModel.findById(metadataId);
                     if (order && order.paymentStatus !== "Paid") {
                         order.paymentStatus = "Paid";
                         order.orderStatus = "Processing";
                         order.gatewayTransactionId = paymentIntent.id;
                         await order.save();
-                        console.log(`✅ Stripe Elements payment confirmed for order ${orderId}`);
+                        console.log(`✅ Stripe Elements payment confirmed for order ${metadataId}`);
                     }
                 }
                 break;
@@ -403,14 +523,22 @@ export const handleStripeWebhook = async (req, res) => {
 
             case "payment_intent.payment_failed": {
                 const paymentIntent = event.data.object;
-                const orderId = paymentIntent.metadata?.orderId;
+                const metadataId = paymentIntent.metadata?.orderId;
 
-                if (orderId) {
-                    const order = await OrderModel.findById(orderId);
+                if (metadataId) {
+                    const checkoutSession = await CheckoutSessionModel.findById(metadataId);
+                    if (checkoutSession) {
+                        checkoutSession.status = "failed";
+                        await checkoutSession.save();
+                        console.log(`ℹ️ CheckoutSession ${metadataId} marked failed (NO Order created)`);
+                        break;
+                    }
+
+                    const order = await OrderModel.findById(metadataId);
                     if (order && order.paymentStatus === "Pending") {
                         order.paymentStatus = "Failed";
                         await order.save();
-                        console.log(`❌ Stripe PaymentIntent failed for order ${orderId}`);
+                        console.log(`❌ Stripe PaymentIntent failed for order ${metadataId}`);
                     }
                 }
                 break;
@@ -457,5 +585,141 @@ export const handleStripeWebhook = async (req, res) => {
     } catch (error) {
         console.error("Stripe webhook processing error:", error);
         res.status(500).json({ success: false, message: "Webhook processing error" });
+    }
+};
+
+/**
+ * POST /api/payment/refund
+ *
+ * Processes a refund for an order paid via Stripe or PayFast.
+ * Body: { orderId, reason, amount }
+ */
+export const refundOrder = async (req, res, next) => {
+    try {
+        const { orderId, reason = "requested_by_customer", amount } = req.body;
+
+        if (!orderId) {
+            return res.status(400).json({ success: false, message: "orderId is required" });
+        }
+
+        const order = await OrderModel.findById(orderId);
+        if (!order) {
+            return res.status(404).json({ success: false, message: "Order not found" });
+        }
+
+        if (order.paymentStatus !== "Paid") {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot refund order with payment status '${order.paymentStatus}'. Only 'Paid' orders can be refunded.`,
+            });
+        }
+
+        const refundAmount = amount ? Number(amount) : order.totalPrice;
+        const gateway = order.paymentGateway || (order.detectedCountry === "PK" ? "PayFast" : "Stripe");
+
+        let refundResult = null;
+
+        // 1. STRIPE REFUND
+        if (gateway === "Stripe") {
+            const paymentIntentId = order.gatewayTransactionId;
+            if (!paymentIntentId) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Order does not have a recorded Stripe transaction ID (paymentIntentId)",
+                });
+            }
+
+            const amountInCents = Math.round(refundAmount * 100);
+
+            try {
+                const stripeRefund = await StripeService.refundPayment({
+                    paymentIntentId,
+                    amountInCents: amount ? amountInCents : undefined, // full refund if amount not specified
+                    reason: reason === "duplicate" || reason === "fraudulent" ? reason : "requested_by_customer",
+                });
+
+                refundResult = {
+                    gateway: "Stripe",
+                    refundId: stripeRefund.id,
+                    status: stripeRefund.status,
+                    amount: stripeRefund.amount / 100,
+                    raw: stripeRefund,
+                };
+            } catch (stripeErr) {
+                console.error("Stripe refund error:", stripeErr);
+                return res.status(502).json({
+                    success: false,
+                    message: `Stripe Refund Failed: ${stripeErr.message}`,
+                });
+            }
+        }
+
+        // 2. PAYFAST REFUND
+        else if (gateway === "PayFast") {
+            const transactionId = order.gatewayTransactionId;
+            const basketId = `ORD-${order._id.toString().slice(-8).toUpperCase()}`;
+
+            try {
+                const payfastRefund = await PayFastService.refundTransaction({
+                    transactionId,
+                    basketId,
+                    amount: refundAmount,
+                    reason,
+                });
+
+                if (!payfastRefund.success) {
+                    return res.status(502).json({
+                        success: false,
+                        message: `PayFast Refund Failed: ${payfastRefund.message}`,
+                    });
+                }
+
+                refundResult = {
+                    gateway: "PayFast",
+                    refundId: payfastRefund.refundId,
+                    status: "succeeded",
+                    amount: refundAmount,
+                    raw: payfastRefund.raw,
+                };
+            } catch (pfErr) {
+                console.error("PayFast refund error:", pfErr);
+                return res.status(502).json({
+                    success: false,
+                    message: `PayFast Refund Failed: ${pfErr.message}`,
+                });
+            }
+        }
+
+        // 3. CASH ON DELIVERY (Manual refund / reversal)
+        else {
+            refundResult = {
+                gateway: "COD",
+                refundId: `REF-COD-${Date.now()}`,
+                status: "succeeded",
+                amount: refundAmount,
+                raw: { note: "COD order payment status marked refunded" },
+            };
+        }
+
+        // 4. Update order payment status and refund audit details
+        order.paymentStatus = "Refunded";
+        order.refundDetails = {
+            refundId: refundResult.refundId,
+            amount: refundAmount,
+            refundedAt: new Date(),
+            reason,
+            gatewayResponse: refundResult.raw,
+        };
+
+        await order.save();
+
+        res.status(200).json({
+            success: true,
+            message: `Order #${order._id} successfully refunded via ${gateway}.`,
+            order,
+            refund: refundResult,
+        });
+    } catch (error) {
+        next(error);
     }
 };

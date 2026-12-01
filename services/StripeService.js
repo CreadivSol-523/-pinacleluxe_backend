@@ -72,6 +72,30 @@ class StripeService {
     }
 
     /**
+     * Create a refund for a payment
+     * @param {object} opts
+     * @param {string} opts.paymentIntentId – Stripe PaymentIntent ID (or charge ID)
+     * @param {number} [opts.amountInCents] – Optional partial amount in cents (if omitted, full refund)
+     * @param {string} [opts.reason] – Reason for refund: duplicate, fraudulent, or requested_by_customer
+     * @returns {Promise<Stripe.Refund>}
+     */
+    async refundPayment({ paymentIntentId, amountInCents, reason = "requested_by_customer" }) {
+        const params = {
+            payment_intent: paymentIntentId,
+        };
+
+        if (amountInCents) {
+            params.amount = Math.round(amountInCents);
+        }
+
+        if (reason) {
+            params.reason = reason;
+        }
+
+        return await this.stripe.refunds.create(params);
+    }
+
+    /**
      * Construct webhook event from raw body
      */
     constructWebhookEvent(rawBody, sigHeader) {

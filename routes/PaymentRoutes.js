@@ -8,6 +8,8 @@ import {
     handleStripeWebhook,
     detectLocation,
     initializeUnifiedPayment,
+    preparePayment,
+    refundOrder,
 } from "../controllers/PaymentController.js";
 
 const router = express.Router();
@@ -17,6 +19,10 @@ router.get("/location", detectLocation);
 
 // Centralized automatic payment provider initialization endpoint
 router.post("/initialize", initializeUnifiedPayment);
+router.post("/prepare", preparePayment);
+
+// Refund route for admin operations (Stripe & PayFast)
+router.post("/refund", refundOrder);
 
 // PayFast Routes (Pakistan)
 router.post("/payfast/initiate", initiatePayFastPayment);

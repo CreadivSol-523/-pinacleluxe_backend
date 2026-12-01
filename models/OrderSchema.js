@@ -35,13 +35,20 @@ const OrderSchema = new mongoose.Schema(
         gatewayTransactionId: { type: String },
         paymentStatus: {
             type: String,
-            enum: ["Pending", "Paid", "Failed"],
+            enum: ["Pending", "Paid", "Failed", "Refunded"],
             default: "Pending",
         },
         orderStatus: {
             type: String,
             enum: ["Pending", "Processing", "Shipped", "Delivered", "Cancelled"],
             default: "Pending",
+        },
+        refundDetails: {
+            refundId: { type: String },
+            amount: { type: Number },
+            refundedAt: { type: Date },
+            reason: { type: String },
+            gatewayResponse: { type: mongoose.Schema.Types.Mixed },
         },
     },
     { timestamps: true }
